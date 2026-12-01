@@ -1,61 +1,59 @@
 # gripper
 
-Control software for a 4-DOF robotic arm (Hiwonder xArm 1S bus servos) with two modes, switched by a hand gesture:
+Control software for a 4-DOF robotic arm that switches between hand-tracking teleoperation and autonomous visual-servoing grasps.
 
-- **Teleop.** A fixed webcam tracks your hand with MediaPipe and the arm follows it.
-- **Autonomous grasp.** A wrist camera finds an object and the arm aligns to it by image-based visual servoing (IBVS), then picks it up once you confirm with a gesture.
+## At a glance
 
-A Raspberry Pi 5 runs perception and planning. An ESP32 runs servo control and safety, so the arm stops safely if the Python side hangs or the USB cable is pulled.
+| | |
+|---|---|
+| Arm | Hiwonder xArm 1S, six LX bus servos (4 DOF plus grip) on a separate 7.4 V rail |
+| Compute | Raspberry Pi 5 for perception and planning; ESP32 for servo control and safety |
+| Teleop | Fixed USB webcam, MediaPipe hand tracking, One-Euro filtered mapping |
+| Autonomous grasp | Wrist camera, blob, YOLO11n or GG-CNN detection, image-based visual servoing (IBVS) |
+| Link | USB-CDC at 1 Mbaud, CRC-8/MAXIM framed messages, 50 Hz command stream |
+| MCU safety | 200 Hz slew limit, soft joint limits, 200 ms command watchdog, e-stop MOSFET |
+| Tests | 100 unit tests, no dependencies needed to run them |
 
 ## Status
 
-The software is written and unit-tested (100 tests, `python3 run_tests.py`), and the state machine runs end to end in `--dry-run` with no hardware. **It has not been run on the arm yet.** Still to do on hardware: flash the ESP32, calibrate each servo's limits, capture the hand-eye transform, and train the grasp models.
+Software complete and unit-tested, and the state machine runs end to end in `--dry-run`; it has not yet been run on the arm. Remaining hardware steps: flash the ESP32, calibrate servo limits, capture the hand-eye transform and train the grasp models.
 
-## Architecture
+## How it works
+
+- A hand gesture switches between teleop and autonomous modes.
+- In teleop, the arm follows the operator's hand as tracked by the fixed webcam.
+- In autonomous mode, the wrist camera finds an object, IBVS aligns the gripper to it, and the arm picks it up once the operator confirms with a gesture.
+- The Pi clamps and slew-limits every command; the ESP32 clamps again independently and stops the arm if the Pi hangs or the USB cable is pulled.
+- A normally-closed e-stop cuts servo power through a low-side MOSFET. The open-palm gesture stop is a convenience, never the only stop.
 
 ```
 hand   -> USB webcam   --+
-object -> wrist camera --+--> Raspberry Pi 5  (this package)
-                                MediaPipe hands, YOLO / GG-CNN grasp,
-                                IBVS, state machine, controller, watchdog
-                                     |
-                                     |  USB-CDC 1 Mbaud, CRC-framed messages
+object -> wrist camera --+--> Raspberry Pi 5: vision, IBVS, state machine, controller
+                                     |  USB-CDC 1 Mbaud, CRC-framed
                                      v
-                              ESP32  (firmware/)
-                                200 Hz slew limit, soft joint limits,
-                                200 ms command watchdog, e-stop MOSFET
+                              ESP32: slew limit, joint limits, watchdog, e-stop
                                      |
                                      v
-                              6 LX bus servos (4 DOF + grip)
-                              on a separate 7.4 V rail, never powered
-                              from the Pi
+                              6 LX bus servos (7.4 V rail, never from the Pi)
 ```
 
-## Layout
+## Repository layout
 
-```
-gripper/               Python package (Pi side)
-  protocol.py          serial wire format + CRC-8/MAXIM (source of truth)
-  kinematics.py        closed-form 2-link IK / FK
-  state_machine.py     IDLE, TELEOP, ARM_AUTO, AUTO_GRASP, RETURN, ESTOP
-  control/             joint limits, teleop mapping (One-Euro), controller
-  vision/              gestures, hand tracking, grasp detection
-                       (blob, YOLO11n, GG-CNN)
-  comms/               async serial link to the ESP32
-  safety/              Pi-side watchdog
-  telemetry/           JSONL logger + FastAPI dashboard
-firmware/esp32_servo/  ESP32 firmware; protocol.h mirrors protocol.py,
-                       limits.h is generated
-config/                robot.yaml (edit this), calibration.yaml (generated)
-tools/                 limit generator, calibration, replay, dataset prep,
-                       training
-tests/                 unit tests
-```
+| Path | Contents |
+|---|---|
+| `gripper/` | Python package: protocol, kinematics, state machine, control, vision, comms, safety, telemetry |
+| `firmware/esp32_servo/` | ESP32 firmware; see its [README](firmware/esp32_servo/README.md) for wiring and flashing |
+| `firmware/test/` | C tests for the servo protocol and CRC |
+| `config/robot.yaml` | Joint limits, geometry and rates (edit this) |
+| `tools/` | Limit generator, calibration, servo sweep, replay, dataset prep, GG-CNN training |
+| `tests/` | Python unit tests |
 
-## Running it
+## Getting started
+
+No hardware or dependencies needed:
 
 ```bash
-python3 run_tests.py                   # unit tests, no dependencies
+python3 run_tests.py                   # unit tests
 python3 tools/gen_firmware_limits.py   # ESP32 limits header from robot.yaml
 python3 -m gripper.main --dry-run      # state machine, no cameras or servos
 ```
@@ -70,12 +68,25 @@ python3 tools/servo_sweep.py --joint base --port /dev/ttyACM0
 python3 -m gripper.main --dashboard                 # dashboard at http://<pi>:8000
 ```
 
-After editing limits or geometry in `config/robot.yaml`, re-run `tools/gen_firmware_limits.py` and reflash the ESP32 so both sides agree.
+After changing limits or geometry in `config/robot.yaml`, re-run `tools/gen_firmware_limits.py` and reflash the ESP32 so both sides agree.
 
-## Pi to ESP32 protocol
+<details>
+<summary>Pi to ESP32 protocol</summary>
 
-Joint angles travel as unsigned centidegrees offset from each joint's `min_deg` (0 to 18000). The conversion to servo units exists in exactly two mirrored places, `comms/mcu_link.py` and `firmware/.../limits.h`. Command frames carry a CRC-8/MAXIM checksum implemented identically in `protocol.py` and `protocol.h`, and `tests/test_protocol.py` pins it (`crc8_maxim("123456789") == 0xA1`).
+Joint angles travel as unsigned centidegrees offset from each joint's `min_deg` (0 to 18000). The conversion to servo units exists in two mirrored places, `gripper/comms/mcu_link.py` and `firmware/esp32_servo/limits.h`. Command frames carry a CRC-8/MAXIM checksum implemented identically in `gripper/protocol.py` and `firmware/esp32_servo/protocol.h`; `tests/test_protocol.py` pins it (`crc8_maxim("123456789") == 0xA1`).
+</details>
 
-## Safety
+<details>
+<summary>Package modules</summary>
 
-The Pi clamps and slew-limits every command, and the ESP32 clamps again independently. The ESP32 also runs a 200 ms command watchdog, reads a normally-closed e-stop button, and cuts servo power through a low-side MOSFET. The open-palm gesture stop is a convenience only, never the sole stop.
+| Module | Role |
+|---|---|
+| `protocol.py` | Serial wire format and CRC-8/MAXIM (source of truth) |
+| `kinematics.py` | Closed-form two-link IK and FK |
+| `state_machine.py` | IDLE, TELEOP, ARM_AUTO, AUTO_GRASP, RETURN, ESTOP |
+| `control/` | Joint limits, teleop mapping, controller, servoing |
+| `vision/` | Gestures, hand tracking, grasp detection, time-of-flight |
+| `comms/` | Async serial link to the ESP32 |
+| `safety/` | Pi-side watchdog |
+| `telemetry/` | JSONL logger and FastAPI dashboard |
+</details>
